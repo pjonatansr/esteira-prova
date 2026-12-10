@@ -1,0 +1,9 @@
+{
+  "name": "esteira-prova",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Sandbox da prova de ponta a ponta da esteira camada 3 (task t_12a40025)",
+  "scripts": {
+    "prova": "echo prova"
+  }
+}

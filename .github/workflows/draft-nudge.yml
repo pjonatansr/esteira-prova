@@ -1,0 +1,74 @@
+name: draft-nudge
+
+# Cobranca do PR verde parado em draft (esteira camada 3).
+#
+# O que faz: de 4 em 4 horas, olha os PRs abertos em draft. Se os checks estao
+# todos verdes e o PR esta parado ha mais de 6 horas, comenta uma vez (marcador
+# `<!-- draft-nudge -->`), aplica o rotulo `draft-parado` e pede ao autor que
+# marque ready ou feche. Nada e mergeado aqui.
+#
+# Por que existe: PR verde em draft nao acorda ninguem. O autor descobre quando
+# alguem reclama, e o pacote fica parado por horas.
+#
+# Idempotencia: o marcador no corpo do comentario e a trava. Marcador presente =
+# silencio, mesmo que o workflow rode dez vezes.
+#
+# Custo: 6 runs por dia, um job de ~20s cada (1 minuto faturado por run), sem
+# `npm ci`, sem build e sem checkout de codigo do PR. ~6 min/dia.
+#
+# `MIN_IDLE_HOURS` (env) e a janela de inatividade; o `workflow_dispatch` aceita
+# 0 para a prova (PR recem-aberto entra na cobranca na hora).
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      min_idle_hours:
+        description: Horas de inatividade exigidas (0 = forca na prova)
+        required: false
+        default: '6'
+      dry_run:
+        description: So imprimir a decisao, sem comentar nem rotular
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  # Rotulo de PR vive na API de issues do GitHub; sem `issues: write` o
+  # `gh pr edit --add-label` volta 403.
+  issues: write
+
+# Uma execucao por vez: duas rodadas ao mesmo tempo comentariam duas vezes o
+# mesmo PR (o marcador so aparece depois do comentario).
+concurrency:
+  group: draft-nudge
+  cancel-in-progress: false
+
+jobs:
+  cobra:
+    name: cobra o draft parado
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout da branch padrao
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Comenta e rotula os drafts parados
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MIN_IDLE_HOURS: ${{ inputs.min_idle_hours || '6' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -uo pipefail
+          args=()
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          node scripts/draft-nudge.mjs "${args[@]}"

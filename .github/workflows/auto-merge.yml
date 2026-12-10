@@ -1,0 +1,111 @@
+name: auto-merge
+
+# Merge automatico da esteira (camada 3).
+#
+# O que faz: quando o CI ou o review-gates terminam num PR, decide se aquele PR
+# pode ser mergeado sozinho e mergeia. A regra e do `esteira-de-ship.md` secao 6
+# e esta escrita em `scripts/auto-merge.mjs` (`decideAutoMerge`), que e puro e
+# testado. Aqui so existe a cola: descobrir o PR, ler o estado pelo `gh` e, se a
+# decisao for sim, rodar `gh pr merge --squash --match-head-commit <sha>`.
+#
+# Por que `workflow_run` e nao `pull_request`: no evento `pull_request` o job
+# roda no sha do merge commit e com token de leitura; aqui precisamos do token
+# com escrita e do estado final dos checks do head sha. Terminado o CI, a
+# decisao e sobre um estado que ja existe.
+#
+# Seguranca: `workflow_run` da acesso a token com escrita, entao NENHUM codigo do
+# PR roda aqui. O checkout e sempre o da branch padrao (o `scripts/auto-merge.mjs`
+# confiavel, o mesmo que passou pelo review), nunca o head do PR.
+#
+# Custo: um job, sem `npm ci` e sem build — o CI do PR ja construiu. Cada run e
+# ~15s de runner (1 minuto faturado).
+#
+# Nao roda em schedule: schedule aqui viraria merge sem evento, e PR parado ja e
+# cobrado pelo `draft-nudge.yml`.
+
+on:
+  # `workflow_run` e o trigger que o card pede, e aqui ele e usado do jeito
+  # seguro: o checkout e sempre da branch padrao e nenhum codigo do PR executa.
+  # Sem essa condicao, workflow_run entregaria token com escrita para codigo de
+  # PR. O ignore abaixo e essa justificativa, nao um "cala a boca" no auditor.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI, review-gates]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Numero do PR (vazio = descobre pelo sha do run)
+        required: false
+        default: ''
+      apply:
+        description: Fazer o merge de verdade
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Por head sha e sem cancelar: dois runs do mesmo PR nao disputam, e um merge
+# nunca e cancelado no meio.
+concurrency:
+  group: auto-merge-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: decide e mergeia
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # So faz sentido em run disparado por PR; o CI manual no main nao tem PR.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request'
+    steps:
+      - name: Checkout da branch padrao (sem o codigo do PR)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Descobre o PR do run
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENTO_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          numero="${INPUT_PR:-${EVENTO_PR:-}}"
+          if [ -z "$numero" ] && [ -n "${HEAD_SHA:-}" ]; then
+            # Fork nao preenche `pull_requests`: cai para a API por sha.
+            if [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              numero=$(gh api "repos/${GH_REPO}/commits/${HEAD_SHA}/pulls" \
+                --jq 'map(select(.state == "open")) | .[0].number // empty')
+            fi
+          fi
+          if [ -z "$numero" ]; then
+            echo "sem PR aberto para este run: nada a decidir"
+            echo "numero=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "PR do run: #$numero"
+          echo "numero=$numero" >> "$GITHUB_OUTPUT"
+
+      - name: Decide (e aplica, se for o caso)
+        if: steps.pr.outputs.numero != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ steps.pr.outputs.numero }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -uo pipefail
+          # Sem `--apply` o script so imprime a decisao. O input `apply` existe
+          # para rodar o workflow em modo seco pelo `workflow_dispatch`.
+          args=(--pr "$PR")
+          if [ "${APPLY:-true}" = "true" ]; then
+            args+=(--apply)
+          fi
+          node scripts/auto-merge.mjs "${args[@]}"

@@ -1,0 +1,201 @@
+name: review-gates
+
+# Gates deterministicos do review, em modo aviso.
+# Nada aqui abre sessao de revisor: ou passa, ou vira aviso no PR.
+# Depois de dois ciclos sem falso-positivo, o continue-on-error sai e o gate bloqueia.
+#
+# Um job so, com um checkout: o repo e privado e cada job conta minuto.
+# O tier roda sempre; zizmor so quando o PR toca .github/workflows; o gate de
+# caminho so quando o PR toca o script de pacote.
+#
+# O tier calculado aqui vira rotulo `tier:A`/`tier:B`/`tier:C` no PR (job
+# `rotula`), porque e pelo rotulo que o merge automatico sabe se pode agir.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: review-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: review gates (aviso)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # O gate so calcula; quem escreve no PR e o job `rotula`, logo abaixo.
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classifica o PR e escolhe os gates
+        id: tier
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          base="origin/$BASE_REF"
+          changed=$(git diff --name-only "$base"...HEAD)
+          lines=$(git diff --numstat "$base"...HEAD | awk '{a+=$1; d+=$2} END {print a+d+0}')
+
+          has_workflows=false
+          if grep -qE '^\.github/workflows/.*\.ya?ml$' <<< "$changed"; then
+            has_workflows=true
+          fi
+
+          packers=$(ls scripts/zip.mjs scripts/*pack*.mjs scripts/*pack*.sh scripts/*tar*.mjs 2>/dev/null | sort -u || true)
+          has_packer=false
+          for path in $packers; do
+            if grep -qxF "$path" <<< "$changed"; then
+              has_packer=true
+            fi
+          done
+
+          tier=A
+          reason="ate 50 linhas"
+          if [ "$lines" -gt 400 ]; then tier=C; reason="acima de 400 linhas"; fi
+          if grep -qE '(^\.github/workflows/|supabase|migration|auth|middleware|caddy|deploy|docker|infra|package(-lock)?\.json|pnpm-lock|\.sql$)' <<< "$changed"; then
+            tier=C; reason="toca arquivo sensivel"
+          elif [ "$lines" -gt 50 ]; then tier=B; reason="51 a 400 linhas"; fi
+          if ! grep -qvE '\.(md|mdx|txt|rst)$' <<< "$changed"; then tier=A; reason="so docs"; fi
+
+          echo "tier=$tier ($reason), linhas=$lines"
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          echo "has_workflows=$has_workflows" >> "$GITHUB_OUTPUT"
+          echo "has_packer=$has_packer" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Review: tier $tier"
+            echo "linhas alteradas: $lines"
+            echo "motivo: $reason"
+            case "$tier" in
+              A) echo "Sem parecer de modelo: so gates." ;;
+              B) echo "Uma pista de parecer." ;;
+              *) echo "Duas pistas de parecer, com leitor de fora do papel." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Injecao em workflow (zizmor)
+        if: steps.tier.outputs.has_workflows == 'true'
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only "origin/$BASE_REF"...HEAD -- '.github/workflows/*.yml')
+          echo "workflows alterados:"
+          echo "$changed"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet zizmor
+          "$RUNNER_TEMP/venv/bin/zizmor" --format sarif $changed > zizmor.sarif || true
+          count=$(python3 - <<'PY'
+          import json
+          try:
+              data = json.load(open('zizmor.sarif'))
+          except Exception:
+              print(0)
+              raise SystemExit
+          rules = {'template-injection', 'dangerous-triggers'}
+          n = 0
+          for run in data.get('runs', []):
+              for r in run.get('results', []):
+                  rid = (r.get('ruleId') or '').lower()
+                  if any(x in rid for x in rules):
+                      n += 1
+          print(n)
+          PY
+          )
+          echo "achados de injecao: $count"
+          test "$count" -eq 0
+
+      - name: Caminho do artefato
+        if: steps.tier.outputs.has_packer == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # So o script que empacota o artefato interessa. Varrer `scripts/`
+          # inteiro pegava import relativo de teste (`../../src/...`) e string
+          # de rota (`/health`) como se fossem caminho de tar.
+          mapfile -t packers < <(ls scripts/zip.mjs scripts/*pack*.mjs scripts/*pack*.sh scripts/*tar*.mjs 2>/dev/null | sort -u || true)
+          echo "scripts conferidos: ${packers[*]}"
+          fail=0
+          while IFS= read -r path; do
+            case "$path" in
+              /*|..|../*|*/..|*/../*) echo "caminho suspeito: $path"; fail=1 ;;
+            esac
+          done < <(grep -hoE "['\"](\.?/?[A-Za-z0-9._/-]+)['\"]" "${packers[@]}" 2>/dev/null | tr -d "'\"" | grep -E '(^\.\.(/|$)|/\.\.(/|$)|^/[A-Za-z0-9._-])' || true)
+          exit "$fail"
+
+  # Unico ponto do workflow com escrita: aplica `tier:A|B|C` no PR e tira o
+  # rotulo do tier anterior quando o tier muda. Sem checkout (nao instala
+  # nada): so `gh`, ~15s de runner. Fork nao recebe rotulo (token de PR de fork
+  # e somente leitura, e o rotulo nao serve para nada fora do repo).
+  rotula:
+    name: rotula o tier no PR
+    needs: gates
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Aplica tier:<T> e remove o anterior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          TIER: ${{ needs.gates.outputs.tier }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TIER:-}" ]; then
+            echo "o gate nao devolveu tier; nada a rotular"
+            exit 0
+          fi
+
+          case "$TIER" in
+            A) cor=0e8a16; desc="tier A: ate 50 linhas ou so docs, so gates" ;;
+            B) cor=fbca04; desc="tier B: 51 a 400 linhas, uma pista de parecer" ;;
+            C) cor=b60205; desc="tier C: acima de 400 linhas ou arquivo sensivel, duas pistas" ;;
+            *) echo "tier inesperado: $TIER"; exit 1 ;;
+          esac
+
+          alvo="tier:$TIER"
+          echo "tier calculado: $TIER (rotulo $alvo)"
+
+          # `--force` e idempotente: cria se nao existe, atualiza se existe.
+          gh label create "$alvo" --color "$cor" --description "$desc" --force >/dev/null
+
+          atual=$(gh pr view "$PR" --json labels --jq '.labels[].name')
+          for nome in $atual; do
+            case "$nome" in
+              tier:A|tier:B|tier:C)
+                if [ "$nome" != "$alvo" ]; then
+                  echo "removendo rotulo antigo: $nome"
+                  gh pr edit "$PR" --remove-label "$nome" >/dev/null
+                fi
+                ;;
+            esac
+          done
+
+          if grep -qxF "$alvo" <<< "$atual"; then
+            echo "rotulo $alvo ja estava no PR"
+          else
+            gh pr edit "$PR" --add-label "$alvo" >/dev/null
+            echo "rotulo $alvo aplicado"
+          fi
+
+          {
+            echo "### Tier no PR"
+            echo "rotulo: \`$alvo\`"
+            echo "quem age por ele: \`auto-merge.yml\` (tier A e B com bloco \`painel:\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
